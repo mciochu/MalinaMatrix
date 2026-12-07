@@ -11,10 +11,13 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from .config import get_settings
+from .core.orientation import ORIENTATIONS
+from .core.module_manager import OverlayManager
 from .history import get_history_range, get_latest_reading, HistoryRangeTooLarge
 from .message_effects import default_message_options, message_options_payload, normalize_message_payload
 
 _settings = get_settings()
+overlays = OverlayManager(_settings)
 _LAMP_MODULE_ENABLED = _settings.boolean("modules", "lamp", True)
 _MESSAGES_MODULE_ENABLED = _settings.boolean("modules", "messages", True)
 
@@ -53,6 +56,8 @@ _I18N_FILES = {
 _CONFIG_PATH = Path(_settings.path).resolve()
 _CONFIG_LOCK = __import__("threading").RLock()
 _LIVE_KEYS = {
+ ("display","orientation"),
+ ("modules","bad_apple"),
  ("clock","format_24h"),("clock","show_seconds"),
  ("fonts","day"),("fonts","sensor"),("fonts","night"),("fonts","message"),("fonts","fallback"),("fonts","sensor_fallback"),
  ("display","screen_order"),("display","screen_dwell_seconds"),("display","normal_refresh_seconds"),("display","message_refresh_seconds"),("display","animation_refresh_seconds"),("display","night_mode_enabled"),("display","night_start_hour"),("display","night_end_hour"),
@@ -125,6 +130,7 @@ def _config_payload():
   "graph_x":"Wykresy · X","graph_y":"Wykresy · Y",
   "info_value_x":"Wartość pomiaru · X","info_value_y":"Wartość pomiaru · Y",
   "wifi_x":"Wskaźnik Wi-Fi · X","wifi_y":"Wskaźnik Wi-Fi · Y",
+  "orientation":"Orientacja fizyczna matrycy",
   "clock_offset_x":"Przesunięcie zegara · X","clock_offset_y":"Przesunięcie zegara · Y",
  }
  groups=[]
@@ -133,7 +139,7 @@ def _config_payload():
   for section in sections:
    if not p.has_section(section):continue
    for key,value in p.items(section):
-    kind=_config_kind(value); choices=["icon","letters"] if (section,key)==("weather","display_style") else None
+    kind=_config_kind(value); choices=["icon","letters"] if (section,key)==("weather","display_style") else (list(ORIENTATIONS) if (section,key)==("display","orientation") else None)
     fields.append({"section":section,"key":key,"label":labels.get(key,key.replace("_"," ").capitalize()),"value":value,"kind":kind,"live":(section,key) in _LIVE_KEYS,"choices":choices})
   groups.append({"id":gid,"label":title,"fields":fields})
  return {"path":str(_CONFIG_PATH),"width":64,"height":8,"clock_width":_clock_layout_width(p),"groups":groups}
@@ -161,6 +167,7 @@ def _save_config_value(section,key,value):
    except ValueError:raise ValueError("Wymagana liczba")
    if not __import__("math").isfinite(n) or abs(n)>1000000:raise ValueError("Liczba poza zakresem")
    text=str(n)
+  if (section,key)==("display","orientation") and text not in ORIENTATIONS:raise ValueError("Nieprawidłowa orientacja")
   if (section,key)==("weather","display_style") and text not in ("icon","letters"):raise ValueError("Dozwolone: icon lub letters")
   coordinate_limits={
    "weather_icon_x":(0,56),"weather_icon_y":(0,0),"temperature_x":(0,51),"temperature_y":(0,3),
@@ -199,6 +206,8 @@ def _save_config_value(section,key,value):
    if os.path.exists(tmp):os.unlink(tmp)
   _settings.reload_if_changed(force=True,min_interval=0.0)
   if (section,key)==("weather","display_style"):_weather_display_style=text
+  if (section,key)==("display","orientation"):
+   overlays.wake.set()
   return {"section":section,"key":key,"value":text,"live":(section,key) in _LIVE_KEYS}
 
 _HISTORY_API_ERROR_LOCK = threading.Lock()
@@ -227,6 +236,14 @@ class MessageHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         request_path = urlsplit(self.path)
+        if request_path.path == '/modules/overlays':
+            self._send_json_response(200, {"modules": overlays.list()})
+            return
+        if request_path.path == '/bad-apple' or request_path.path.startswith('/modules/overlays/'):
+            name = 'bad_apple' if request_path.path == '/bad-apple' else request_path.path.rsplit('/',1)[-1]
+            try: self._send_json_response(200, overlays.status(name))
+            except KeyError: self._send_json_response(404, {"error":"Unknown module"})
+            return
         if request_path.path == '/history':
             try:
                 params = parse_qs(request_path.query, keep_blank_values=True)
@@ -339,6 +356,34 @@ class MessageHandler(BaseHTTPRequestHandler):
             self.end_headers()
 
     def do_POST(self):
+        if self.path == '/bad-apple' or self.path.startswith('/modules/overlays/'):
+            name = 'bad_apple' if self.path == '/bad-apple' else self.path.rsplit('/',1)[-1]
+            try:
+                length = int(self.headers.get('Content-Length', 0))
+                if not 1 <= length <= 256: raise ValueError("Invalid request size")
+                payload = json.loads(self.rfile.read(length).decode('utf-8'))
+                if not isinstance(payload,dict) or payload.get("action") not in ("start","stop","reload"):
+                    raise ValueError("Invalid action")
+                action=payload["action"]
+                state=overlays.status(name)
+                if action=="start":
+                    if (globals().get('_lamp_enabled') or globals().get('_display_test_mode') is not None
+                        or globals().get('_audio_status',{}).get('playing')
+                        or (globals().get('_pending_message') and time.time()-globals().get('_message_received_time',0)<globals().get('_pending_message_options',{}).get('duration',MESSAGE_DISPLAY_SECONDS))):
+                        raise RuntimeError("Najpierw zakończ aktywny tryb wyświetlacza.")
+                    state=overlays.start(name,payload.get("mode",state["available"][0]))
+                elif action=="reload": state=overlays.reload(name)
+                else:
+                    overlays.stop(name)
+                    state=overlays.status(name)
+                self._send_json_response(200,state)
+            except KeyError: self._send_json_response(404,{"error":"Unknown module"})
+            except RuntimeError as exc: self._send_json_response(409,{"error":str(exc)})
+            except (OSError,ValueError,TypeError,SyntaxError) as exc: self._send_json_response(400,{"error":str(exc)})
+            except Exception as exc:
+                print("[OVERLAY] API failed:",exc,file=sys.stderr)
+                self._send_json_response(500,{"error":"Module failed; clock unaffected"})
+            return
         if self.path == '/config':
             try:
                 length=int(self.headers.get('Content-Length',0))
@@ -434,8 +479,17 @@ class MessageHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
         elif self.path == '/weather-style':
-            content_length = min(int(self.headers.get('Content-Length', 0)), 32)
-            requested = self.rfile.read(content_length).decode('utf-8').strip().lower()
+            try:
+                content_length = int(self.headers.get('Content-Length', 0))
+            except (TypeError, ValueError):
+                content_length = -1
+            if not 1 <= content_length <= 32:
+                self.send_response(400)
+                self.send_header('Access-Control-Allow-Origin', '*')
+                self.end_headers()
+                self.wfile.write(b'Invalid request size')
+                return
+            requested = self.rfile.read(content_length).decode('utf-8', errors='replace').strip().lower()
             if requested not in {'letters', 'icon'}:
                 self.send_response(400)
                 self.send_header('Access-Control-Allow-Origin', '*')
@@ -513,8 +567,17 @@ class MessageHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(b'OK')
         elif self.path == '/display-test':
-            content_length = min(int(self.headers.get('Content-Length', 0)), 32)
-            requested = self.rfile.read(content_length).decode('utf-8').strip().lower()
+            try:
+                content_length = int(self.headers.get('Content-Length', 0))
+            except (TypeError, ValueError):
+                content_length = -1
+            if not 1 <= content_length <= 32:
+                self.send_response(400)
+                self.send_header('Access-Control-Allow-Origin', '*')
+                self.end_headers()
+                self.wfile.write(b'Invalid request size')
+                return
+            requested = self.rfile.read(content_length).decode('utf-8', errors='replace').strip().lower()
             allowed_modes = {'temp', 'hum', 'press', 'weather', 'night'}
             if requested == 'off':
                 _display_test_mode = None
@@ -551,5 +614,3 @@ def start_http_server():
         server.serve_forever()
     except Exception as e:
         print(f"HTTP server error on {WEB_HOST}:{WEB_PORT}: {e}", file=sys.stderr)
-
-[executed on device: malina (5f975671-b674-4ac4-965e-55c199641524)]

@@ -199,5 +199,3 @@ def get_weather_nonblocking():
         "precipitation_kind": None,
         "precipitation_time": None,
     }
-
-[executed on device: malina (5f975671-b674-4ac4-965e-55c199641524)]

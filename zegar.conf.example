@@ -22,6 +22,7 @@ lamp = true
 
 # Optional modules. Audio remains disabled by default.
 audio_visualizer = false
+bad_apple = false
 flip_clock = false
 info_transitions = false
 
@@ -49,6 +50,8 @@ sensor_fallback = BUILTIN:TINY_FONT
 # Place additional BDF files in zegar_app/assets/fonts/custom/.
 
 [display]
+# Optional physical rotation: portrait_left or portrait_right.
+orientation = landscape
 # Built-in screens: temperature, humidity, pressure, weather.
 # Custom screens are added to this list after their plugin is enabled below.
 screen_order = temperature, humidity, pressure, weather

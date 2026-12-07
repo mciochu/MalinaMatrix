@@ -3,6 +3,7 @@ import importlib
 import threading
 
 from .plugin_loader import load_extension
+from .overlays import OverlayManager
 
 
 class ModuleManager:

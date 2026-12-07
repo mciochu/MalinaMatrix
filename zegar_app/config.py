@@ -19,6 +19,7 @@ class Settings:
         self._reload_lock = threading.Lock()
         self._last_stat_check = 0.0
         self._fingerprint = None
+        self.revision = 0
         self._read_initial()
 
     @staticmethod
@@ -87,6 +88,7 @@ class Settings:
             self.parser = candidate
             self._fingerprint = fingerprint
             self._warned.clear()
+            self.revision += 1
             print("[CONFIG] Configuration reloaded.", file=__import__("sys").stderr)
             return True
 

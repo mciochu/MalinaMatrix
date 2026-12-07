@@ -59,6 +59,12 @@ LED8x8ICONS = {
 #---------------------------------------------------------
 'SUNNY'                             : 0x9142183dbc184289 ,
 'RAIN'                              : 0x55aa55aa55aa55aa ,
+# mini deszcz — oryginalne bajty wierszy: 00 54 2a 54 2a 00 00 00
+'MINI_DESZCZ'                       : 0x0000002a542a5400 ,
+# mini ikona śniegu — oryginalne bajty wierszy: 00 04 2e 74 20 00 00 00
+'MINI_SNOW'                         : 0x00000020742e0400 ,
+# pasek opadów — pozioma linia w wierszu 6: 00 00 00 00 00 00 ff 00
+'PRECIPITATION_BAR'                 : 0x00ff000000000000 ,
 'CLOUD'                             : 0x00007e818999710e ,
 'SHOWERS'                           : 0x152a7e818191710e ,
 'SNOW'                              : 0xa542a51818a542a5 ,

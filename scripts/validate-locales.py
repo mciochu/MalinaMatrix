@@ -92,8 +92,11 @@ source_files = [WEB / "i18n.js", WEB / "message-studio.js", WEB / "index.html"]
 references = set()
 for source in source_files:
     if source.exists():
-        references.update(REFERENCE_RE.findall(source.read_text(encoding="utf-8")))
-dynamic_prefixes = {'range.', 'duration.'}
+        text = source.read_text(encoding="utf-8")
+        references.update(REFERENCE_RE.findall(text))
+        references.update(re.findall(r'data-i18n(?:-aria-label)?="([^"]+)"', text))
+        references.update(re.findall(r"\bpanelText\(\s*['\"]([^'\"]+)['\"]", text))
+dynamic_prefixes = {'range.', 'duration.', 'overlay.', 'config.field.', 'display.'}
 unknown = sorted(ref for ref in references - fallback_keys if ref not in dynamic_prefixes)
 if unknown:
     fail(f"translation references without dictionary entries: {unknown}")

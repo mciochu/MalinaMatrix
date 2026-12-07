@@ -26,3 +26,9 @@ Thumbs.db
 .vscode/
 .idea/
 *.swp
+
+# Local Bad Apple video and generated frame data
+zegar_app/assets/bad_apple/*.bin
+zegar_app/assets/bad_apple/*.npy
+zegar_app/assets/bad_apple/*.tmp
+zegar_app/assets/bad_apple/*.bak

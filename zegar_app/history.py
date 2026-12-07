@@ -454,6 +454,3 @@ def get_hourly_averages(hours=6):
                 _hourly_cache_retry_at[hours] = time.monotonic() + 30.0
             _log_limited("led-history-worker", f"Could not start LED history worker: {type(exc).__name__}")
     return cached
-
-
-[executed on device: malina (5f975671-b674-4ac4-965e-55c199641524)]

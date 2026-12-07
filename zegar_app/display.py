@@ -23,6 +23,8 @@ from .flip_clock import FlipClockAnimator, FLIP_CLOCK_ENABLED, FRAME_INTERVAL
 from .info_transition import InfoTransition, INFO_TRANSITIONS_ENABLED, FRAME_INTERVAL as INFO_FRAME_INTERVAL
 from .assets.icons.weather_icons import LED8x8ICONS as _WEATHER_ICONS
 from .core.module_manager import ModuleManager
+from .core.fast_matrix import FastMatrix
+from .core.orientation import PORTRAIT_ORIENTATIONS, get_orientation
 from .core.screen_registry import ScreenRegistry
 from .sensor_hub import SensorHub
 
@@ -251,7 +253,12 @@ def run_clock(n, block_orientation, rotate, inreverse, show_seconds, blink=True,
         initial_clock_display = time.strftime('%H:%M' if fmt24 else '%I:%M', now)
 
     initial_night = is_night()
-    if initial_night:
+    orientation = get_orientation(settings, device.size)
+    if orientation in PORTRAIT_ORIENTATIONS:
+        from .core import portrait
+        device.contrast(night_contrast if initial_night else day_contrast)
+        device.display(portrait.render(clock_text=initial_clock_display,night=True,mode=0,env={},font=temp_font,orientation=orientation))
+    elif initial_night:
         device.contrast(night_contrast)
         initial_width = textsize(initial_clock_display, font=temp_font)[0]
         initial_x = (device.width - initial_width) // 2
@@ -288,7 +295,10 @@ def run_clock(n, block_orientation, rotate, inreverse, show_seconds, blink=True,
         history_ready.set()
         if verbose:
             print("[CONFIG] Historia wyłączona — SQLite nie jest uruchamiane.", file=sys.stderr)
+    clock_display = initial_clock_display
     last_db_log = 0
+    overlay_history_retry = threading.Event()
+    fast_overlay = None
     flip_clock = FlipClockAnimator(initial_clock_display)
     info_transition = InfoTransition()
     previous_info_mode = None
@@ -338,7 +348,7 @@ def run_clock(n, block_orientation, rotate, inreverse, show_seconds, blink=True,
     def restart_signature():
         restart_sections = ("modules", "hardware", "sensors", "web", "network",
                             "effects", "screens", "extensions")
-        values = [(section, tuple(sorted(settings.items(section).items()))) for section in restart_sections]
+        values = [(section, tuple(sorted((k,v) for k,v in settings.items(section).items() if not (section == "modules" and k == "bad_apple")))) for section in restart_sections]
         for section in settings.parser.sections():
             if section.startswith("sensors."):
                 values.append((section, tuple(sorted(settings.items(section).items()))))
@@ -364,6 +374,7 @@ def run_clock(n, block_orientation, rotate, inreverse, show_seconds, blink=True,
         ("sensor_fallback", "BUILTIN:TINY_FONT"),
     ))
     next_config_check = time.monotonic() + 2.0
+    config_revision = settings.revision
     clock_format_24h = settings.boolean("clock", "format_24h", fmt24)
     clock_show_seconds = settings.boolean("clock", "show_seconds", show_seconds)
 
@@ -378,10 +389,15 @@ def run_clock(n, block_orientation, rotate, inreverse, show_seconds, blink=True,
     try:
         while True:
             mode_changed_this_loop = False
+            if overlay_history_retry.is_set():
+                overlay_history_retry.clear()
+                last_db_log = min(last_db_log, time.time()-max(0,history_log_interval-60))
             config_now = time.monotonic()
             if config_now >= next_config_check:
                 next_config_check = config_now + 2.0
-                if settings.reload_if_changed():
+                settings.reload_if_changed()
+                if settings.revision != config_revision:
+                    config_revision = settings.revision
                     new_restart_signature = restart_signature()
                     if new_restart_signature != active_restart_signature:
                         print("[CONFIG] Some changes require a service restart; current module and hardware state is unchanged.", file=sys.stderr)
@@ -441,9 +457,15 @@ def run_clock(n, block_orientation, rotate, inreverse, show_seconds, blink=True,
                 audio_active, audio_connected, audio_levels, audio_device = False, False, (), None
             web_control._audio_status = {'enabled': audio_visualizer is not None, 'connected': bool(audio_connected), 'playing': bool(audio_active), 'device': audio_device}
             audio_active = audio_active and not lamp_active
+            display_test_mode = web_control._display_test_mode
+            # Existing explicit display modes always have priority.
+            if lamp_active or is_showing_message or audio_active or display_test_mode is not None:
+                web_control.overlays.stop()
+            overlay_frame = web_control.overlays.frame() if modules["web_control"] and device.width == 64 and device.height == 8 else None
+            overlay_active = overlay_frame is not None
             actual_night = is_night()
             # Test pozwala wymusić tryb dzienny lub nocny niezależnie od godziny.
-            night = (web_control._display_test_mode == 'night') if web_control._display_test_mode is not None else actual_night
+            night = (display_test_mode == 'night') if display_test_mode is not None else actual_night
 
             # Lampka korzysta z tego samego sterownika SPI, bez drugiego procesu.
             # MAX7219 ma 16 poziomów jasności; panel WWW ustawia je w procentach.
@@ -475,6 +497,18 @@ def run_clock(n, block_orientation, rotate, inreverse, show_seconds, blink=True,
                     if not history_ready.is_set():
                         # Historia nadal przygotowuje się w tle; ponów próbę za sekundę.
                         last_db_log = current_time - 299
+                    elif overlay_active:
+                        # Time sync uses subprocesses; never run it on the animation thread.
+                        def overlay_persist(sample= dict(env_data)):
+                            if not is_time_synced():
+                                overlay_history_retry.set()
+                                return
+                            temp,hum,press=(sample.get(k) for k in ('temp','hum','press'))
+                            if any(v is not None for v in (temp,hum,press)):
+                                if log_to_db(temp,hum,press) and graph_enabled:
+                                    refresh_hourly_cache(settings.integer("history","graph_hours",6,1,168))
+                        threading.Thread(target=overlay_persist,daemon=True,name="sensor-persist").start()
+                        last_db_log=current_time
                     elif is_time_synced():
                         temp = env_data.get('temp')
                         hum = env_data.get('hum')
@@ -500,9 +534,9 @@ def run_clock(n, block_orientation, rotate, inreverse, show_seconds, blink=True,
                         # Ponów próbę za około 60 sekund, bez wywoływania oczekiwania blokującego pętlę.
                         last_db_log = current_time - 240
 
-            if not is_showing_message and not night and not lamp_active and not audio_active:
+            if not is_showing_message and not night and not lamp_active and not audio_active and not overlay_active:
                 # ----- TYLKO DZIEŃ: harmonogram ekranów -----
-                if web_control._display_test_mode is None:
+                if display_test_mode is None:
                     scheduler_now = time.monotonic()
                     if not auto_cycle_active:
                         # Po wiadomości/trybie nocnym licz pełny czas od ponownego
@@ -520,14 +554,14 @@ def run_clock(n, block_orientation, rotate, inreverse, show_seconds, blink=True,
                 else:
                     # Tryby testowe pozostają przypięte, nie uczestniczą w cyklu.
                     auto_cycle_active = False
-                    requested_mode = {'temp': 0, 'hum': 1, 'press': 2, 'weather': 3}[web_control._display_test_mode]
+                    requested_mode = {'temp': 0, 'hum': 1, 'press': 2, 'weather': 3}[display_test_mode]
                     if requested_mode in screen_modes:
                         mode = requested_mode
             else:
                 # Wiadomość/tryb nocny nie powinny zużywać czasu ekspozycji ekranu.
                 auto_cycle_active = False
 
-            if not is_showing_message and not night and not lamp_active and not audio_active:
+            if not is_showing_message and not night and not lamp_active and not audio_active and not overlay_active:
                 # ----- TYLKO DZIEŃ: przygotowanie napisów na wyświetlacz -----
                 if mode >= 1000:
                     info_display = "__CUSTOM_SCREEN__"
@@ -555,6 +589,52 @@ def run_clock(n, block_orientation, rotate, inreverse, show_seconds, blink=True,
                 if verbose:
                     print(f"Env data: {env_data} Mode: {mode}", file=sys.stderr)
 
+            if overlay_active:
+                if fast_overlay is None:
+                    fast_overlay=FastMatrix(device)
+                fast_overlay.send(overlay_frame)
+                # Absolute frame deadline, not fixed delay after rendering.
+                delay=web_control.overlays.frame_delay(0.02)
+                web_control.overlays.wake.wait(delay)
+                web_control.overlays.wake.clear()
+                continue
+            if fast_overlay is not None:
+                print("[OVERLAY PERF]", fast_overlay.summary(), file=sys.stderr)
+                fast_overlay=None
+            orientation = get_orientation(settings, device.size)
+            if orientation in PORTRAIT_ORIENTATIONS:
+                from .core import portrait
+                portrait_message=None
+                if is_showing_message:
+                    spec=message_options.get("font","CONFIGURED")
+                    active_font=clock_font
+                    if spec!="CONFIGURED":
+                        if spec not in message_font_cache:
+                            message_font_cache[spec]=_load_configured_font(spec,fallback_font,"portrait message",verbose)
+                        active_font=message_font_cache[spec]
+                    portrait_message=(web_control._pending_message,active_font,msg_elapsed,message_options)
+                custom_frame=None
+                if mode>=1000 and not night and not lamp_active and not is_showing_message and not audio_active:
+                    custom_frame=screen_registry.request_custom_frame(mode,{"width":64,"height":8,"clock":clock_display,"sensors":dict(env_data),"timestamp":time.time(),"local_time":time.localtime()})
+                weather_data=get_weather_nonblocking() if mode==3 and modules["weather"] and not night and not lamp_active and not is_showing_message and not audio_active else None
+                hourly_data=get_hourly_averages(settings.integer("history","graph_hours",6,1,168)) if graph_enabled and mode in (0,1,2) and not night and not lamp_active and not is_showing_message and not audio_active else ()
+                wifi_on=False
+                if modules["wifi_indicator"] and not night and not lamp_active and not is_showing_message and not audio_active:
+                    wifi_on=check_internet() or time.time()%2.0<.3
+                frame=portrait.render(clock_text=clock_display,night=night,mode=mode,env=env_data,font=temp_font,
+                    weather=weather_data,weather_icon=_draw_weather_icon,weather_label=weather_label,
+                    weather_style=web_control._weather_display_style,preview=web_control._weather_preview,
+                    hourly=hourly_data,graph=graph_enabled,wifi=wifi_on,
+                    lamp=web_control._lamp_density if lamp_active else None,message_spec=portrait_message,
+                    audio=audio_levels if audio_active else None,custom=custom_frame,orientation=orientation)
+                device.display(frame)
+                if mode_changed_this_loop:mode_started_at=time.monotonic()
+                delay=animation_sleep if (lamp_active or audio_active) else (message_sleep if is_showing_message else normal_sleep)
+                if auto_cycle_active and web_control._display_test_mode is None and not night:
+                    delay=min(delay,max(.02,screen_dwell_seconds-(time.monotonic()-mode_started_at)))
+                web_control.overlays.wake.wait(max(.02,delay))
+                web_control.overlays.wake.clear()
+                continue
             with canvas(device) as draw:
                 if lamp_active:
                     # Lampka ma pierwszeństwo przed zegarem, planszami i wiadomościami.
@@ -807,7 +887,7 @@ def run_clock(n, block_orientation, rotate, inreverse, show_seconds, blink=True,
 
                 # Custom screens render to an 8-row buffer on their own worker.
                 # The main display loop only copies the latest validated bitmap.
-                if mode >= 1000 and not lamp_active and not is_showing_message:
+                if mode >= 1000 and not lamp_active and not is_showing_message and not overlay_active:
                     draw.rectangle((0, 0, device.width - 1, device.height - 1), fill="black")
                     frame = screen_registry.request_custom_frame(mode, {
                         "width": device.width,
@@ -828,7 +908,7 @@ def run_clock(n, block_orientation, rotate, inreverse, show_seconds, blink=True,
                              font=time_font, fill="white")
 
                 # Wi-Fi indicator is optional and only shown in day mode.
-                if modules["wifi_indicator"] and not night and not audio_active:
+                if modules["wifi_indicator"] and not night and not audio_active and not overlay_active:
                     has_internet = check_internet()
                     wx = settings.integer("layout", "wifi_x", device.width - 1, 0, 63)
                     wy = settings.integer("layout", "wifi_y", 0, 0, 7)
@@ -851,7 +931,8 @@ def run_clock(n, block_orientation, rotate, inreverse, show_seconds, blink=True,
                     sleep_seconds = 0.02
                 else:
                     sleep_seconds = min(sleep_seconds, remaining)
-            time.sleep(max(0.02, sleep_seconds))
+            web_control.overlays.wake.wait(max(0.02, sleep_seconds))
+            web_control.overlays.wake.clear()
     except KeyboardInterrupt:
         device.show()
         device.clear()
@@ -859,8 +940,7 @@ def run_clock(n, block_orientation, rotate, inreverse, show_seconds, blink=True,
         if sensor_hub is not None:
             sensor_hub.close()
         screen_registry.close()
+        web_control.overlays.close()
         module_manager.close()
         if previous_sigterm_handler is not None:
             signal.signal(signal.SIGTERM, previous_sigterm_handler)
-
-[executed on device: malina (5f975671-b674-4ac4-965e-55c199641524)]
